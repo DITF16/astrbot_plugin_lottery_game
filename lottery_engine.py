@@ -265,6 +265,12 @@ class LotteryDB:
                 card_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS identity_aliases (
+                platform_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                bound_at TEXT NOT NULL
+            );
             """
         )
         self.conn.commit()
@@ -297,6 +303,48 @@ class LotteryDB:
     def close(self) -> None:
         with self._lock:
             self.conn.close()
+
+    def canonical_user_id(self, platform_id: str) -> str:
+        """Return the stable lottery account ID for a platform identity."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT user_id FROM identity_aliases WHERE platform_id=?",
+                (str(platform_id),),
+            ).fetchone()
+            return str(row[0]) if row else str(platform_id)
+
+    def bind_identity(self, platform_id: str, old_user_id: str, platform: str, bound_at: str) -> str:
+        """Bind an official-platform identity to the legacy QQ account."""
+        platform_id, old_user_id = str(platform_id), str(old_user_id)
+        if not old_user_id.isdigit():
+            raise ValueError("QQ号必须是纯数字。")
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self.conn.execute(
+                    "SELECT user_id FROM identity_aliases WHERE platform_id=?", (platform_id,)
+                ).fetchone()
+                if existing and str(existing[0]) != old_user_id:
+                    raise ValueError("该官方账号已经绑定过其他彩票账号。")
+                current = self.conn.execute("SELECT user_id FROM players WHERE user_id=?", (platform_id,)).fetchone()
+                legacy = self.conn.execute("SELECT user_id FROM players WHERE user_id=?", (old_user_id,)).fetchone()
+                if current and platform_id != old_user_id and not legacy:
+                    self.conn.execute("UPDATE players SET user_id=? WHERE user_id=?", (old_user_id, platform_id))
+                    self.conn.execute("UPDATE checkins SET user_id=? WHERE user_id=?", (old_user_id, platform_id))
+                    self.conn.execute("UPDATE tickets SET user_id=? WHERE user_id=?", (old_user_id, platform_id))
+                    self.conn.execute("UPDATE scratch_sales SET user_id=? WHERE user_id=?", (old_user_id, platform_id))
+                    self.conn.execute("UPDATE player_stats SET user_id=? WHERE user_id=?", (old_user_id, platform_id))
+                    self.conn.execute("UPDATE scratch_rewards SET user_id=? WHERE user_id=?", (old_user_id, platform_id))
+                self.conn.execute(
+                    "INSERT INTO identity_aliases(platform_id,user_id,platform,bound_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(platform_id) DO UPDATE SET user_id=excluded.user_id, platform=excluded.platform, bound_at=excluded.bound_at",
+                    (platform_id, old_user_id, platform, bound_at),
+                )
+                self.conn.commit()
+                return old_user_id
+            except BaseException:
+                self.conn.rollback()
+                raise
 
     def scratch_seen(self, message_key: str) -> bool:
         with self._lock:

@@ -9,11 +9,12 @@ from collections import OrderedDict
 from datetime import date, timedelta
 from pathlib import Path
 from uuid import uuid4
+from PIL import Image as PILImage, ImageDraw
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
-from astrbot.api.message_components import Node, Nodes, Plain, Image
+from astrbot.api.message_components import Node, Nodes, Plain, Image as ImageComponent
 
 from .lottery_engine import GAME_FRONT, GAME_RED, LotteryDB, parse_ticket
 from .scratch import DEFAULT_TIERS, LEGACY_TIERS, TIERS, find_font, make_card, parse_scratch_order, render_card, validate_table
@@ -24,7 +25,7 @@ from .statistics_store import StatisticsStore
 from .admin_web import LotteryWeb
 
 
-@register("astrbot_plugin_lottery_game", "DITF16", "双色球、大乐透与刮刮乐小游戏", "1.3.0")
+@register("astrbot_plugin_lottery_game", "DITF16", "双色球、大乐透与刮刮乐小游戏", "1.3.1")
 class LotteryPlugin(Star):
     """提供刮刮乐、双色球、大乐透和龙门币管理。"""
 
@@ -73,7 +74,11 @@ class LotteryPlugin(Star):
         return message in (
             "彩票帮助", "彩票签到", "签到", "彩票余额", "余额", "富豪榜", "我的彩票",
             f"{GAME_RED}走势", f"{GAME_FRONT}走势",
-        ) or message.startswith(("刮刮乐", GAME_RED, GAME_FRONT))
+        ) or message.startswith(("刮刮乐", GAME_RED, GAME_FRONT, "绑定旧彩票数据"))
+
+    @staticmethod
+    def _is_napcat(event) -> bool:
+        return str(event.get_platform_name()).lower() in {"aiocqhttp", "napcat", "onebot", "onebot11"}
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_message(self, event: AstrMessageEvent):
@@ -117,11 +122,20 @@ class LotteryPlugin(Star):
                 "双色球走势 / 大乐透走势：查看近30日开奖号码走势图\n"
                 "富豪榜：查看累计中奖、单张最高奖金两个前十榜"
             )
-        user_id = str(event.get_sender_id())
+        platform_id = str(event.get_sender_id())
         today = date.today().isoformat()
+        if message.startswith("绑定旧彩票数据"):
+            old_qq = message[len("绑定旧彩票数据"):].strip()
+            if not old_qq:
+                return event.plain_result("格式：绑定旧彩票数据 QQ号，例如：绑定旧彩票数据 123456")
+            bound = await asyncio.to_thread(
+                self.db.bind_identity, platform_id, old_qq, str(event.get_platform_name()), today
+            )
+            return event.plain_result(f"绑定成功，今后将继续使用 QQ号 {bound} 的彩票数据。")
         if message == "富豪榜":
             return await self._leaderboard_image(event, today)
-        nickname = await self._nicknames.resolve(event, user_id, today)
+        nickname = await self._nicknames.resolve(event, platform_id, today)
+        user_id = await asyncio.to_thread(self.db.canonical_user_id, platform_id)
         await asyncio.to_thread(self.db.update_qq_nicknames, [(user_id, nickname)], today)
         if message.startswith("刮刮乐"):
             return await self._scratch(event, user_id, nickname, today, message)
@@ -198,7 +212,7 @@ class LotteryPlugin(Star):
                 path = self.data_dir / "scratch_images" / f"{ticket_id}.png"
                 await asyncio.to_thread(render_card, card, nickname, balance, ticket_id, path, font,
                                         self.config.get("emoji_font_path", ""))
-                content = [Plain(f"第 {index}/{count} 张 · 票号 {ticket_id}"), Image.fromFileSystem(str(path))]
+                content = [Plain(f"第 {index}/{count} 张 · 票号 {ticket_id}"), ImageComponent.fromFileSystem(str(path))]
             except Exception:
                 logger.exception("刮刮乐图片生成失败，保留已完成的票据与结算")
                 content = [Plain(
@@ -207,7 +221,45 @@ class LotteryPlugin(Star):
                 )]
             nodes.append(Node(uin=event.get_self_id(), name="龙门彩票", content=content))
         await asyncio.to_thread(self._prune_images, self.data_dir / "scratch_images")
-        return event.chain_result([Nodes(nodes)])
+        image_paths = [
+            self.data_dir / "scratch_images" / f"{ticket_id}.png"
+            for ticket_id, _ in sales
+        ]
+        if count == 1:
+            # 单张图片直接发送，避免出现只有一张图片的伪合并转发。
+            path = image_paths[0]
+            return event.chain_result([ImageComponent.fromFileSystem(str(path))])
+        if self._is_napcat(event):
+            # NapCat/OneBot v11 支持一个 Nodes 容器承载全部图片节点。
+            return event.chain_result([Nodes(nodes)])
+        merged = await asyncio.to_thread(
+            self._merge_scratch_images, image_paths, self.data_dir / "scratch_images" / f"merged_{uuid4().hex}.png"
+        )
+        return event.chain_result([ImageComponent.fromFileSystem(str(merged))])
+
+    @staticmethod
+    def _merge_scratch_images(paths, output):
+        images = [PILImage.open(path).convert("RGB") for path in paths]
+        try:
+            gap, margin = 18, 24
+            width = max(image.width for image in images)
+            height = sum(image.height for image in images) + gap * (len(images) - 1) + margin * 2
+            canvas = PILImage.new("RGB", (width + margin * 2, height), "#20252b")
+            y = margin
+            draw = ImageDraw.Draw(canvas)
+            for index, image in enumerate(images, 1):
+                x = margin + (width - image.width) // 2
+                canvas.paste(image, (x, y))
+                y += image.height
+                if index != len(images):
+                    draw.rectangle((margin, y, width + margin, y + gap), fill="#20252b")
+                    y += gap
+            output.parent.mkdir(parents=True, exist_ok=True)
+            canvas.save(output, "PNG")
+            return str(output)
+        finally:
+            for image in images:
+                image.close()
 
     @staticmethod
     def _prune_images(directory):

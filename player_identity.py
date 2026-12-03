@@ -39,4 +39,15 @@ class QQNicknames:
                     nickname = sender.get("nickname") if isinstance(sender, dict) else None
                     if isinstance(nickname, str) and nickname.strip():
                         return nickname.strip()
+        raw = getattr(event.message_obj, "raw_message", None)
+        if isinstance(raw, dict):
+            sender = raw.get("author") or raw.get("sender") or {}
+            if isinstance(sender, dict):
+                nickname = sender.get("username") or sender.get("nickname")
+                if isinstance(nickname, str) and nickname.strip():
+                    self._cache[key] = (today, nickname.strip())
+                    self._cache.move_to_end(key)
+                    while len(self._cache) > 2048:
+                        self._cache.popitem(last=False)
+                    return nickname.strip()
         return user_id
